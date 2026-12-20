@@ -2,6 +2,7 @@ package com.instantreplay.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,12 +11,20 @@ import android.os.Looper
 import android.transition.TransitionManager
 import android.view.View
 import android.widget.Button
+import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -40,11 +49,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewFinder: PreviewView
     private lateinit var replayPlayerView: PlayerView
     private lateinit var replaySpeedControls: View
+    private lateinit var proSettingsPanel: View
 
     private lateinit var btnRecord: Button
     private lateinit var btnReplay: Button
     private lateinit var btnToggleLayout: Button
     private lateinit var btnCloseReplay: Button
+
+    private lateinit var btnTorch: Button
+    private lateinit var btnProSettings: Button
+    private lateinit var btnResHD: Button
+    private lateinit var btnResFHD: Button
+    private lateinit var btnResUHD: Button
+    private lateinit var btnManualMode: Button
+
+    private lateinit var tvZoomLabel: TextView
+    private lateinit var seekZoom: SeekBar
+    private lateinit var tvEvLabel: TextView
+    private lateinit var seekEv: SeekBar
+    private lateinit var tvIsoLabel: TextView
+    private lateinit var seekIso: SeekBar
+    private lateinit var tvShutterLabel: TextView
+    private lateinit var seekShutter: SeekBar
 
     private lateinit var btnRewind5s: Button
     private lateinit var btnSpeed025: Button
@@ -54,9 +80,17 @@ class MainActivity : AppCompatActivity() {
 
     private var currentMode = ViewMode.FULL_CAMERA
 
+    private var camera: Camera? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var currentRecording: Recording? = null
     private var isLoopRecording = false
+
+    // إعدادات البرو
+    private var selectedQuality: Quality = Quality.HD
+    private var isTorchOn = false
+    private var isManualMode = false
+    private var currentIso = 400
+    private var currentShutterDenom = 120 // 1/120 ثانية
 
     private lateinit var ringBuffer: RingBufferManager
     private lateinit var videoMerger: VideoMerger
@@ -93,11 +127,28 @@ class MainActivity : AppCompatActivity() {
         viewFinder = findViewById(R.id.viewFinder)
         replayPlayerView = findViewById(R.id.replayPlayerView)
         replaySpeedControls = findViewById(R.id.replaySpeedControls)
+        proSettingsPanel = findViewById(R.id.proSettingsPanel)
 
         btnRecord = findViewById(R.id.btnRecord)
         btnReplay = findViewById(R.id.btnReplay)
         btnToggleLayout = findViewById(R.id.btnToggleLayout)
         btnCloseReplay = findViewById(R.id.btnCloseReplay)
+
+        btnTorch = findViewById(R.id.btnTorch)
+        btnProSettings = findViewById(R.id.btnProSettings)
+        btnResHD = findViewById(R.id.btnResHD)
+        btnResFHD = findViewById(R.id.btnResFHD)
+        btnResUHD = findViewById(R.id.btnResUHD)
+        btnManualMode = findViewById(R.id.btnManualMode)
+
+        tvZoomLabel = findViewById(R.id.tvZoomLabel)
+        seekZoom = findViewById(R.id.seekZoom)
+        tvEvLabel = findViewById(R.id.tvEvLabel)
+        seekEv = findViewById(R.id.seekEv)
+        tvIsoLabel = findViewById(R.id.tvIsoLabel)
+        seekIso = findViewById(R.id.seekIso)
+        tvShutterLabel = findViewById(R.id.tvShutterLabel)
+        seekShutter = findViewById(R.id.seekShutter)
 
         btnRewind5s = findViewById(R.id.btnRewind5s)
         btnSpeed025 = findViewById(R.id.btnSpeed025)
@@ -107,6 +158,9 @@ class MainActivity : AppCompatActivity() {
 
         ringBuffer = RingBufferManager(cacheDir, maxChunks = 6)
         videoMerger = VideoMerger(this)
+
+        setupProControls()
+        updateResolutionButtonsUI()
 
         if (allPermissionsGranted()) {
             startCamera()
@@ -136,6 +190,134 @@ class MainActivity : AppCompatActivity() {
         btnSpeed05.setOnClickListener { setReplaySpeed(0.5f) }
         btnSpeed1.setOnClickListener { setReplaySpeed(1.0f) }
         btnSaveHighlight.setOnClickListener { saveHighlightClip() }
+    }
+
+    private fun setupProControls() {
+        btnProSettings.setOnClickListener {
+            proSettingsPanel.visibility =
+                if (proSettingsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+
+        btnTorch.setOnClickListener {
+            isTorchOn = !isTorchOn
+            camera?.cameraControl?.enableTorch(isTorchOn)
+            btnTorch.alpha = if (isTorchOn) 1.0f else 0.6f
+        }
+
+        btnResHD.setOnClickListener { changeResolution(Quality.HD) }
+        btnResFHD.setOnClickListener { changeResolution(Quality.FHD) }
+        btnResUHD.setOnClickListener { changeResolution(Quality.UHD) }
+
+        seekZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val linearZoom = progress / 100f
+                camera?.cameraControl?.setLinearZoom(linearZoom)
+                val zoomRatio = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: (1f + linearZoom * 4f)
+                tvZoomLabel.text = String.format("التقريب (Zoom): %.1fx", zoomRatio)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        seekEv.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val cam = camera ?: return
+                val range = cam.cameraInfo.exposureState.exposureCompensationRange
+                val index = range.lower + ((range.upper - range.lower) * progress / 100)
+                cam.cameraControl.setExposureCompensationIndex(index)
+                tvEvLabel.text = "التعريض (EV): $index"
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        btnManualMode.setOnClickListener {
+            isManualMode = !isManualMode
+            seekIso.isEnabled = isManualMode
+            seekShutter.isEnabled = isManualMode
+            btnManualMode.text = if (isManualMode) {
+                "التحكم اليدوي (ISO / الغالق): يدوي (PRO)"
+            } else {
+                "التحكم اليدوي (ISO / الغالق): تلقائي"
+            }
+            applyManualExposureSettings()
+        }
+
+        seekIso.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                currentIso = (100 + progress).coerceAtLeast(100)
+                if (isManualMode) {
+                    tvIsoLabel.text = "ISO: $currentIso"
+                    applyManualExposureSettings()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        seekShutter.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                // من 1/30 ثانية حتى 1/1000 ثانية
+                currentShutterDenom = 30 + (progress * 970 / 100)
+                if (isManualMode) {
+                    tvShutterLabel.text = "سرعة الغالق (Shutter): 1/${currentShutterDenom}s"
+                    applyManualExposureSettings()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyManualExposureSettings() {
+        val cam = camera ?: return
+        val camera2Control = Camera2CameraControl.from(cam.cameraControl)
+
+        if (isManualMode) {
+            val exposureTimeNs = 1_000_000_000L / currentShutterDenom
+            tvIsoLabel.text = "ISO: $currentIso"
+            tvShutterLabel.text = "سرعة الغالق (Shutter): 1/${currentShutterDenom}s"
+
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, currentIso)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+                .build()
+            camera2Control.setCaptureRequestOptions(options)
+        } else {
+            tvIsoLabel.text = "ISO: تلقائي"
+            tvShutterLabel.text = "سرعة الغالق (Shutter): تلقائي"
+
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                .build()
+            camera2Control.setCaptureRequestOptions(options)
+        }
+    }
+
+    private fun changeResolution(quality: Quality) {
+        if (isLoopRecording) {
+            Toast.makeText(this, "أوقف التصوير أولاً لتغيير الدقة", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedQuality = quality
+        updateResolutionButtonsUI()
+        startCamera()
+        val label = when (quality) {
+            Quality.UHD -> "4K (UHD)"
+            Quality.FHD -> "1080p (FHD)"
+            else -> "720p (HD)"
+        }
+        Toast.makeText(this, "تم ضبط الدقة على $label", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateResolutionButtonsUI() {
+        btnResHD.alpha = if (selectedQuality == Quality.HD) 1.0f else 0.5f
+        btnResFHD.alpha = if (selectedQuality == Quality.FHD) 1.0f else 0.5f
+        btnResUHD.alpha = if (selectedQuality == Quality.UHD) 1.0f else 0.5f
     }
 
     private fun allPermissionsGranted(): Boolean {
@@ -168,6 +350,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             ViewMode.SPLIT_SCREEN -> {
+                proSettingsPanel.visibility = View.GONE
                 replayPlayerView.visibility = View.VISIBLE
                 replaySpeedControls.visibility = View.VISIBLE
                 btnToggleLayout.visibility = View.VISIBLE
@@ -192,6 +375,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             ViewMode.PIP -> {
+                proSettingsPanel.visibility = View.GONE
                 replayPlayerView.visibility = View.VISIBLE
                 replaySpeedControls.visibility = View.VISIBLE
                 btnToggleLayout.visibility = View.VISIBLE
@@ -280,14 +464,20 @@ class MainActivity : AppCompatActivity() {
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(viewFinder.surfaceProvider)
             }
+            val qualitySelector = QualitySelector.from(
+                selectedQuality,
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+            )
             val recorder = Recorder.Builder()
-                .setQualitySelector(QualitySelector.from(Quality.HD))
+                .setQualitySelector(qualitySelector)
                 .build()
             videoCapture = VideoCapture.withOutput(recorder)
             cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(
+            camera = cameraProvider.bindToLifecycle(
                 this, CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture
             )
+            if (isTorchOn) camera?.cameraControl?.enableTorch(true)
+            if (isManualMode) applyManualExposureSettings()
         }, ContextCompat.getMainExecutor(this))
     }
 
